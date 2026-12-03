@@ -7,10 +7,5 @@ fi
 
 npm install
 node change-release-version.js "$@"
-cd ../documentation
-rm -rf ./node-modules
-npm install
-npm run build
-cd ..
-rm -rf ./docs
-mv ./documentation/build ./docs
+# the documentation website is not built here: the release workflow starts the documentation
+# workflow once the new install page is pushed

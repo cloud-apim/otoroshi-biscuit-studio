@@ -55,3 +55,16 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           branch: 'main'
+
+  # a push made with the GITHUB_TOKEN starts no workflow, so the documentation workflow is started
+  # by hand to publish the install page with the new version
+  publish-documentation:
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: start the documentation workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run documentation.yaml --repo ${{ github.repository }} --ref main

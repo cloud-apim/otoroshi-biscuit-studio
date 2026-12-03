@@ -1,0 +1,134 @@
+# The tools and the tasks of the project (https://mise.jdx.dev).
+#
+#   mise install                  installs the tools below
+#   mise tasks                    lists the tasks
+#   mise run <task> [args]        runs one, its arguments are passed on (mise run test:suite RevocationSuite)
+
+[tools]
+# JDK 17+, the release is built on 17
+java = "temurin-17"
+# the launcher only, the build runs the sbt of project/build.properties
+sbt = "1.12.9"
+# the biscuit web components and the documentation website
+node = "24"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks.compile]
+description = "Compile the extension"
+run = "sbt compile"
+
+[tasks.assembly]
+description = "Build the fat jar (target/scala-3.x.y/otoroshi-biscuit-studio-assembly_3-dev.jar)"
+run = "sbt assembly"
+
+[tasks.rebuild]
+description = "Build the fat jar, then restart the dev Otoroshi that loads it (OTOROSHI_RELOAD_FILE)"
+depends = ["assembly"]
+# the dev otoroshi loads the jar through a symlink (otoroshi/lib/vendor-biscuit-studio.jar), a reload is enough
+run = '''
+jar="$(ls -t target/scala-3.*/otoroshi-biscuit-studio-assembly_3-dev.jar | head -1)"
+# an assembly that failed midway can leave a truncated jar, which otoroshi would load
+if ! unzip -l "$jar" > /dev/null 2>&1; then
+  echo "$jar is not a complete jar, the dev otoroshi is not restarted" >&2
+  exit 1
+fi
+reload="${OTOROSHI_RELOAD_FILE:-{{config_root}}/../../otoroshi/otoroshi/app/reload.diff}"
+if [ -d "$(dirname "$reload")" ]; then
+  date > "$reload"
+  echo "built $jar ($(du -h "$jar" | cut -f1)), dev otoroshi restarting"
+else
+  echo "built $jar, no dev otoroshi at $(dirname "$reload") (set OTOROSHI_RELOAD_FILE to the reload.diff of its app directory)"
+fi
+'''
+
+[tasks.clean]
+description = "Remove the build outputs"
+run = "sbt clean"
+
+[tasks."clean:zinc"]
+description = "Remove the incremental compilation state, after an sbt run killed while it compiled (error while loading X.tasty)"
+run = "rm -rf target/scala-3.*/zinc target/scala-3.*/classes target/scala-3.*/test-classes"
+
+[tasks.release]
+description = "Build and publish a release on github through the release workflow: mise run release 2.2.0"
+usage = 'arg "<version>" help="the version to release, also the name of its tag"'
+confirm = "Start the release workflow on github?"
+run = 'gh workflow run release.yaml --repo cloud-apim/otoroshi-biscuit-studio -f version="${usage_version}"'
+
+# ---------------------------------------------------------------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks.test]
+description = "Run every suite"
+run = "sbt test"
+
+[tasks."test:suite"]
+description = "Run one suite, or only its tests matching a filter: mise run test:suite PluginsChainSuite '*attenuate*'"
+usage = '''
+arg "<suite>" help="the name of the suite class, or a testOnly pattern"
+arg "[filter]" help="a munit glob on the names of its tests, with * only (*attenuate*)"
+'''
+run = '''
+case "${usage_suite}" in
+  *.*|\**) suite="${usage_suite}" ;;
+  *) suite="*.${usage_suite}" ;;
+esac
+if [ -n "${usage_filter:-}" ]; then
+  sbt "testOnly ${suite} -- ${usage_filter}"
+else
+  sbt "testOnly ${suite}"
+fi
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# biscuit web components (a rollup build into src/main/resources/cloudapim/extensions/biscuit/webcomponents, committed)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks."components:install"]
+description = "Install the dependencies of the biscuit web components"
+dir = "{{config_root}}/biscuit-web-components"
+# skipped while the lock file is older than the last install (--force to run it anyway)
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
+run = "npm install --no-audit --no-fund && touch node_modules/.package-lock.json"
+
+[tasks."components:build"]
+description = "Build the biscuit web components into the extension resources"
+depends = ["components:install"]
+dir = "{{config_root}}/biscuit-web-components"
+run = "npm run build"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# documentation website (docusaurus, published on github pages by .github/workflows/documentation.yaml)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[tasks."doc:install"]
+description = "Install the dependencies of the documentation website"
+dir = "{{config_root}}/documentation"
+run = "npm install --no-audit --no-fund"
+
+[tasks."doc:dev"]
+description = "Serve the documentation with hot reload on http://localhost:3000/otoroshi-biscuit-studio/"
+depends = ["doc:install"]
+dir = "{{config_root}}/documentation"
+run = "npm start"
+
+[tasks."doc:build"]
+description = "Build the documentation website in documentation/build, as the documentation workflow does"
+depends = ["doc:install"]
+dir = "{{config_root}}/documentation"
+run = "npm run build"
+
+[tasks."doc:serve"]
+description = "Serve the built documentation website"
+depends = ["doc:build"]
+dir = "{{config_root}}/documentation"
+run = "npm run serve"
+
+[tasks."doc:publish"]
+description = "Rebuild and publish the documentation website on github pages without a push (documentation workflow)"
+run = "gh workflow run documentation.yaml --repo cloud-apim/otoroshi-biscuit-studio"

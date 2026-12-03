@@ -60,6 +60,22 @@ Default Otoroshi UI credentials : admin / password
 
 [API Reference](https://cloud-apim.github.io/otoroshi-biscuit-studio/docs/api)
 
+## Development
+
+The tools (JDK 17, sbt, node) and the tasks of the project are declared in [`mise.toml`](./mise.toml), for [mise](https://mise.jdx.dev):
+
+```sh
+mise install              # the tools
+mise tasks                # every task
+mise run test             # every test suite
+mise run assembly         # the fat jar, in target/scala-3.x.y/otoroshi-biscuit-studio-assembly_3-dev.jar
+mise run doc:dev          # the documentation website with hot reload
+```
+
+The documentation website is not committed: its source is in [`documentation/`](./documentation), and pushing to `main`
+with changes under `documentation/` triggers [`.github/workflows/documentation.yaml`](./.github/workflows/documentation.yaml),
+which builds it and publishes it to GitHub Pages as an artifact.
+
 ## Funding
 
 This project was funded by the French Government under the [France 2030 plan](https://www.economie.gouv.fr/france-2030), operated by [Cap Digital](https://www.capdigital.com/) and [Bpifrance](https://www.bpifrance.fr/), and is supported by the European Union – [NextGenerationEU](https://next-generation-eu.europa.eu/).
