@@ -23,12 +23,12 @@ curl -L -o otoroshi.jar 'https://github.com/MAIF/otoroshi/releases/download/v18.
 
 ### Download the Biscuit Studio extension
   
-[![Download Otoroshi Biscuit Studio extension](https://img.shields.io/github/release/cloud-apim/otoroshi-biscuit-studio.svg) ](https://github.com/cloud-apim/otoroshi-biscuit-studio/releases/download/2.3.0/otoroshi-biscuit-studio-2.3.0.jar)
+[![Download Otoroshi Biscuit Studio extension](https://img.shields.io/github/release/cloud-apim/otoroshi-biscuit-studio.svg) ](https://github.com/cloud-apim/otoroshi-biscuit-studio/releases/download/2.4.0/otoroshi-biscuit-studio-2.4.0.jar)
 
 You can download the latest release of `otoroshi-biscuit-studio` from https://github.com/cloud-apim/otoroshi-biscuit-studio/releases/latest
 
 ```sh
-curl -L -o biscuit-studio-extension.jar 'https://github.com/cloud-apim/otoroshi-biscuit-studio/releases/download/2.3.0/otoroshi-biscuit-studio-2.3.0.jar'
+curl -L -o biscuit-studio-extension.jar 'https://github.com/cloud-apim/otoroshi-biscuit-studio/releases/download/2.4.0/otoroshi-biscuit-studio-2.4.0.jar'
 ```
 
 ### Run Otoroshi with the Biscuit Studio Extension
