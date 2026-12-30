@@ -2,8 +2,9 @@ package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.plugins
 
 import org.apache.pekko.Done
 import com.cloud.apim.otoroshi.extensions.biscuit.entities.{BiscuitExtractorConfig, VerificationContext, VerifierConfig}
-import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils
-import org.biscuitsec.biscuit.datalog.{RunLimits, SymbolTable}
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.{BiscuitDatalog, BiscuitUtils}
+import org.biscuitsec.biscuit.datalog.{Origin, SymbolTable}
+import org.biscuitsec.biscuit.token.builder.Fact
 import org.biscuitsec.biscuit.token.builder.Term.Str
 import org.biscuitsec.biscuit.token.{Biscuit, UnverifiedBiscuit}
 import org.joda.time.DateTime
@@ -13,6 +14,7 @@ import otoroshi.next.plugins.api.*
 import otoroshi.security.IdGenerator
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.{biscuitExtension, biscuitExtensionOpt}
+import play.api.Logger
 import play.api.libs.json.*
 import play.api.mvc.Results
 
@@ -154,6 +156,8 @@ object BiscuitUserExtractorConfig {
 
 class BiscuitUserExtractor extends NgPreRouting {
 
+  private val logger = Logger("biscuit-user-extractor-plugin")
+
   override def name: String = "Cloud APIM - Biscuit User Extractor"
 
   override def description: Option[String] = "This plugin extract an user from a biscuit token".some
@@ -185,8 +189,11 @@ class BiscuitUserExtractor extends NgPreRouting {
     ctx: NgPreRoutingContext
   )(using env: Env, ec: ExecutionContext): Future[Either[NgPreRoutingError, Done]] = {
     val _config = ctx.cachedConfig(internalName)(BiscuitUserExtractorConfig.format).getOrElse(BiscuitUserExtractorConfig())
-    val config = BiscuitUserExtractorConfig.format.reads(_config.json.stringify.evaluateEl(ctx.attrs).parseJson).get
-    val ext = env.biscuitExtension
+    // the validations hold lines of datalog, their expressions are evaluated apart
+    val config = BiscuitUserExtractorConfig.format
+      .reads(_config.copy(validations = Json.obj()).json.evaluateElOnStrings(ctx.attrs))
+      .get
+      .copy(validations = _config.validations)
     val pubKey: Option[org.biscuitsec.biscuit.crypto.PublicKey] = env.biscuitExtensionOpt.flatMap(_.states.keypair(config.keypairRef)) match {
       case None => config.pubKey.flatMap(pk => Try(new org.biscuitsec.biscuit.crypto.PublicKey(BiscuitUtils.getAlgo(config.pubKeyAlg.getOrElse("ED25519")), pk)).toOption)
       case Some(keypair) => keypair.getPubKey.some
@@ -201,63 +208,39 @@ class BiscuitUserExtractor extends NgPreRouting {
               case Right(biscuitUnverified) => {
                 Try(biscuitUnverified.verify(pubKey)).toEither match {
                   case Left(err) => if (config.enforce) handleError(s"Biscuit token is not valid : ${err}") else Done.right.vfuture
-                  case Right(biscuitToken) => {
-                    config.verifierRef.flatMap(ref => ext.states.biscuitVerifier(ref)) match {
-                      case Some(_verifier) => {
-                        val verifier = _verifier.copy(config = VerifierConfig.format.reads(_verifier.config.json.stringify.evaluateEl(ctx.attrs).parseJson).get)
-                        verifier.verify(ctx.request, Some(VerificationContext(ctx.route, ctx.request, None, None, ctx.attrs)), ctx.attrs).flatMap {
-                          case Left(err) => if (config.enforce) handleError(s"invalid biscuit token: ${err}") else Done.right.vfuture
-                          case Right(_) => extractIdNameAndEmail(ctx, biscuitToken, config)
-                        }
-                      }
-                      case None => {
-                        val listOfTokenRevocationIds = biscuitToken.revocation_identifiers().asScala.map(_.toHex).toList
-                        val facts = config.validations.select("facts").asOpt[Seq[String]].getOrElse(Seq.empty[String])
-                        val rules = config.validations.select("rules").asOpt[Seq[String]].getOrElse(Seq.empty[String])
-                        val checks = config.validations.select("checks").asOpt[Seq[String]].getOrElse(Seq.empty[String])
-                        val policies = config.validations.select("policies").asOpt[Seq[String]].getOrElse(Seq.empty[String])
-                        if (facts.isEmpty && rules.isEmpty && checks.isEmpty && policies.isEmpty) {
-                          ext.datastores.biscuitRevocationDataStore.existsAny(listOfTokenRevocationIds).flatMap { existAnyRevokedToken =>
-                            if (existAnyRevokedToken && config.enforce) {
-                              handleError("Token is revoked")
-                            } else if (existAnyRevokedToken && !config.enforce) {
-                              Done.right.vfuture
-                            } else {
-                              extractIdNameAndEmail(ctx, biscuitToken, config)
-                            }
-                          }
-                        } else {
-                          val authorizer = biscuitUnverified.authorizer()
-                          authorizer.set_time()
-                          val maxFacts = ext.configuration.getOptional[Int]("verifier_run_limit.max_facts").getOrElse(1000)
-                          val maxIterations = ext.configuration.getOptional[Int]("verifier_run_limit.max_iterations").getOrElse(100)
-                          val maxTime = java.time.Duration.ofMillis(ext.configuration.getOptional[Long]("verifier_run_limit.max_time").getOrElse(1000))
-                          facts.foreach(str => authorizer.add_fact(str))
-                          rules.foreach(str => authorizer.add_rule(str))
-                          checks.foreach(str => authorizer.add_check(str))
-                          policies.foreach(str => authorizer.add_policy(str))
-                          ext.datastores.biscuitRevocationDataStore.existsAny(listOfTokenRevocationIds).flatMap { existAnyRevokedToken =>
-                            if (existAnyRevokedToken && config.enforce) {
-                              handleError("Token is revoked")
-                            } else if (existAnyRevokedToken && !config.enforce) {
-                              Done.right.vfuture
-                            } else {
-                              Try(authorizer.authorize(new RunLimits(maxFacts, maxIterations, maxTime))).toEither match {
-                                case Left(err) if config.enforce => handleError(s"invalid biscuit token: ${err}")
-                                case Left(_) if !config.enforce =>  Done.right.vfuture
-                                case Right(_) => extractIdNameAndEmail(ctx, biscuitToken, config)
-                              }
-                            }
-                          }
-                        }
-                      }
+                  case Right(biscuitToken) => verifyToken(ctx, token, biscuitToken, config).flatMap {
+                    case Left(err) => {
+                      logger.error(s"invalid biscuit token on route '${ctx.route.id}': ${err}")
+                      if (config.enforce) handleError("invalid biscuit token") else Done.right.vfuture
                     }
+                    case Right(_) => extractIdNameAndEmail(ctx, biscuitToken, config)
                   }
                 }
               }
             }
           }
           case None => if (config.enforce) unauthorized(Json.obj("error" -> "unauthorized", "error_description" -> "Biscuit not found in request")) else Done.right.vfuture
+        }
+      }
+    }
+  }
+
+  // the token the user comes from is the one that is verified, with its own checks and its revocation
+  private def verifyToken(ctx: NgPreRoutingContext, token: String, biscuitToken: Biscuit, config: BiscuitUserExtractorConfig)(using env: Env, ec: ExecutionContext): Future[Either[String, Unit]] = {
+    val context = VerificationContext(ctx.route, ctx.request, None, None, ctx.attrs).some
+    config.verifierRef.filter(_.trim.nonEmpty) match {
+      case Some(ref) => env.biscuitExtension.states.biscuitVerifier(ref) match {
+        case None => Left(s"verifier '${ref}' not found").vfuture
+        case Some(verifier) => verifier.config.evaluateEl(ctx.attrs) match {
+          case Left(err) => Left(err).vfuture
+          case Right(verifierConfig) => verifier.copy(config = verifierConfig).verifyBase64Token(token, context)
+        }
+      }
+      case None => {
+        def lines(name: String): Seq[String] = config.validations.select(name).asOpt[Seq[String]].getOrElse(Seq.empty[String])
+        VerifierConfig(checks = lines("checks"), facts = lines("facts"), rules = lines("rules"), policies = lines("policies")).evaluateEl(ctx.attrs) match {
+          case Left(err) => Left(err).vfuture
+          case Right(validations) => validations.verify(biscuitToken, context)
         }
       }
     }
@@ -274,7 +257,8 @@ class BiscuitUserExtractor extends NgPreRouting {
         f.setAccessible(true)
         f
       }.flatMap(v => Option(v.get(biscuitToken))).map(_.asInstanceOf[SymbolTable]).foreach { symbols =>
-        biscuitToken.authorizer().facts().facts().values().asScala.flatMap(_.asScala).foreach { fact =>
+        // only the facts of the first block, the one signed by the keypair: any holder of the token can add the others
+        Option(biscuitToken.authorizer().facts().facts().get(new Origin(0))).toSeq.flatMap(_.asScala).foreach { fact =>
           val nameLng = fact.predicate().name().toInt
           val name = symbols.get_s(nameLng)
           val value: String = fact.predicate().terms().asScala.map(t => symbols.print_term(t)).mkString(", ")
@@ -294,9 +278,14 @@ class BiscuitUserExtractor extends NgPreRouting {
   }
 
   def extractIdNameAndEmail(ctx: NgPreRoutingContext, biscuitToken: Biscuit, config: BiscuitUserExtractorConfig): Future[Either[NgPreRoutingError, Done]] = {
-    val otoroshiEmail = biscuitToken.authorizer().query(s"biscuit_email($$id) <- ${config.emailKey}($$id)")
-    val otoroshiName = biscuitToken.authorizer().query(s"biscuit_name($$id) <- ${config.nameKey}($$id)")
-    val otoroshiUserId = biscuitToken.authorizer().query(s"biscuit_user_id($$id) <- ${config.userIdKey}($$id)")
+    def query(name: String, key: String) = {
+      // the keys can come from an expression
+      if (BiscuitDatalog.isName(key)) biscuitToken.authorizer().query(s"${name}($$id) <- ${key}($$id)")
+      else java.util.Collections.emptySet[Fact]()
+    }
+    val otoroshiEmail = query("biscuit_email", config.emailKey)
+    val otoroshiName = query("biscuit_name", config.nameKey)
+    val otoroshiUserId = query("biscuit_user_id", config.userIdKey)
 
     val biscuitUserId: Option[String] = {
       Try(otoroshiUserId).toOption

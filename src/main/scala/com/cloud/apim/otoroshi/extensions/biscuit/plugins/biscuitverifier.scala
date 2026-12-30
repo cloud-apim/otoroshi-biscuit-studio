@@ -1,6 +1,6 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.plugins
 
-import com.cloud.apim.otoroshi.extensions.biscuit.entities.{BiscuitVerifier, VerificationContext, VerifierConfig}
+import com.cloud.apim.otoroshi.extensions.biscuit.entities.{BiscuitVerifier, VerificationContext}
 import otoroshi.env.Env
 import otoroshi.gateway.Errors
 import otoroshi.next.plugins.api.NgAccess.NgAllowed
@@ -99,19 +99,24 @@ class BiscuitTokenVerifierPlugin extends NgAccessValidator {
     env.biscuitExtensionOpt match {
       case None => NgAccess.NgDenied(Results.InternalServerError(Json.obj("error" -> "extension not found"))).vfuture
       case Some(ext) => {
-        val verifiers = config.verifierRefs.flatMap { id =>
-          ext.states.biscuitVerifier(id).map { verifier =>
-            verifier.copy(config = VerifierConfig.format.reads(verifier.config.json.stringify.evaluateEl(ctx.attrs).parseJson).get)
-          }
+        val verifiers = config.verifierRefs.flatMap(id => ext.states.biscuitVerifier(id))
+        val unknownRefs = config.verifierRefs.filter(id => ext.states.biscuitVerifier(id).isEmpty)
+        if (unknownRefs.nonEmpty) {
+          logger.error(s"biscuit verifiers not found on route '${ctx.route.id}': ${unknownRefs.mkString(", ")}")
         }
         var hasFailed = false
-        var errors = Seq.empty[String]
+        var errors = if (verifiers.isEmpty) Seq("no verifier found") else Seq.empty[String]
 
         def next(items: Seq[BiscuitVerifier]): Future[NgAccess] = {
           items.headOption match {
             case None => if (hasFailed || config.enforce) forbidden(ctx, errors) else NgAllowed.vfuture
             case Some(head) => {
-              head.verify(ctx.request, Some(VerificationContext(ctx.route, ctx.request, ctx.user, ctx.apikey, ctx.attrs)), ctx.attrs).flatMap {
+              val verification = head.config.evaluateEl(ctx.attrs) match {
+                case Left(err) => Left(err).vfuture
+                case Right(verifierConfig) => head.copy(config = verifierConfig)
+                  .verify(ctx.request, Some(VerificationContext(ctx.route, ctx.request, ctx.user, ctx.apikey, ctx.attrs)), ctx.attrs)
+              }
+              verification.flatMap {
                 case Left(err) if err == "no token" => {
                   errors = errors:+ err
                   next(items.tail)
@@ -130,11 +135,7 @@ class BiscuitTokenVerifierPlugin extends NgAccessValidator {
           }
         }
 
-        if (verifiers.isEmpty) {
-          NgAccess.NgAllowed.vfuture
-        } else {
-          next(verifiers)
-        }
+        next(verifiers)
       }
     }
   }

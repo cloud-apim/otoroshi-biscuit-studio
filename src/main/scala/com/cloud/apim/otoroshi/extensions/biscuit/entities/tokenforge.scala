@@ -1,13 +1,13 @@
 package com.cloud.apim.otoroshi.extensions.biscuit.entities
 
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.{BiscuitDatalog, BiscuitUtils}
 import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils.handleBiscuitErrors
 import org.biscuitsec.biscuit.crypto.KeyPair
 import org.biscuitsec.biscuit.token.Biscuit
-import org.biscuitsec.biscuit.token.builder.Block
+import org.biscuitsec.biscuit.token.builder.{Block, Fact}
 import org.biscuitsec.biscuit.token.builder.Utils.{fact, string}
-import org.biscuitsec.biscuit.token.builder.parser.Parser
 import org.joda.time.DateTime
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.models.*
 import otoroshi.next.extensions.AdminExtensionId
@@ -33,7 +33,7 @@ case class BiscuitForgeConfig(
 ) {
   def json: JsValue = BiscuitForgeConfig.format.writes(this)
 
-  def createToken(privKeyValue: String, userOpt: Option[PrivateAppsUser] = None): Either[String, Biscuit] = {
+  def createToken(privKeyValue: String, userOpt: Option[PrivateAppsUser] = None, extraFacts: Seq[Fact] = Seq.empty): Either[String, Biscuit] = {
 
     val keypair = new KeyPair(privKeyValue)
     val rng = new SecureRandom()
@@ -65,42 +65,35 @@ case class BiscuitForgeConfig(
       }
     }
 
-    // Resources
-    config.resources
-      .map(_.trim.stripSuffix(";"))
-      .foreach(r => authority_builder.add_fact(s"""resource("${r}")"""))
+    extraFacts.foreach(r => authority_builder.add_fact(r))
 
-    // Checks
-    config.checks
-      .map(_.trim.stripSuffix(";"))
-      .map(Parser.check)
-      .filter(_.isRight)
-      .map(_.get()._2)
-      .foreach(r => authority_builder.add_check(r))
+    for {
+      checkList <- BiscuitDatalog.checks(config.checks)
+      factList <- BiscuitDatalog.facts(config.facts)
+      ruleList <- BiscuitDatalog.rules(config.rules)
+      token <- {
+        BiscuitDatalog.resources(config.resources).foreach(r => authority_builder.add_fact(r))
+        checkList.foreach(r => authority_builder.add_check(r))
+        factList.foreach(r => authority_builder.add_fact(r))
+        ruleList.foreach(r => authority_builder.add_rule(r))
+        Try(Biscuit.make(rng, keypair, authority_builder.build())).toEither match {
+          case Left(err: org.biscuitsec.biscuit.error.Error) =>
+            Left(handleBiscuitErrors(err))
+          case Left(_) =>
+            Left(handleBiscuitErrors(new org.biscuitsec.biscuit.error.Error.InternalError()))
+          case Right(biscuitToken) => Right(biscuitToken)
+        }
+      }
+    } yield token
+  }
 
-    // Facts
-    config.facts
-      .map(_.trim.stripSuffix(";"))
-      .map(Parser.fact)
-      .filter(_.isRight)
-      .map(_.get()._2)
-      .foreach(r => authority_builder.add_fact(r))
-
-    // Rules
-    config.rules
-      .map(_.trim.stripSuffix(";"))
-      .map(Parser.rule)
-      .filter(_.isRight)
-      .map(_.get()._2)
-      .foreach(r => authority_builder.add_rule(r))
-
-    Try(Biscuit.make(rng, keypair, authority_builder.build())).toEither match {
-      case Left(err: org.biscuitsec.biscuit.error.Error) =>
-        Left(handleBiscuitErrors(err))
-      case Left(_) =>
-        Left(handleBiscuitErrors(new org.biscuitsec.biscuit.error.Error.InternalError()))
-      case Right(biscuitToken) => Right(biscuitToken)
-    }
+  // the expressions of the lines of datalog only give values, see BiscuitDatalog.evaluateLine
+  def evaluateEl(evaluate: String => String): Either[String, BiscuitForgeConfig] = {
+    for {
+      checkLines <- BiscuitDatalog.evaluateLines(checks)(evaluate)
+      factLines <- BiscuitDatalog.evaluateLines(facts)(evaluate)
+      ruleLines <- BiscuitDatalog.evaluateLines(rules)(evaluate)
+    } yield copy(checks = checkLines, facts = factLines, rules = ruleLines, resources = resources.map(evaluate))
   }
 }
 
@@ -157,37 +150,35 @@ case class BiscuitTokenForge(
 
   def theTags: Seq[String] = tags
 
-  def forgeToken(remoteFactsCtx: JsValue = JsNull, userOpt: Option[PrivateAppsUser] = None)(using env: Env, ec: ExecutionContext): Future[Either[String, Biscuit]] = {
+  // an entity is usable from its own tenant, or from every tenant when it is located in all of them
+  private def usable(entity: EntityLocationSupport): Boolean = BiscuitUtils.isUsableFrom(entity, location)
+
+  def forgeToken(remoteFactsCtx: JsValue = JsNull, userOpt: Option[PrivateAppsUser] = None, extraFacts: Seq[Fact] = Seq.empty)(using env: Env, ec: ExecutionContext): Future[Either[String, Biscuit]] = {
     env.biscuitExtension.states.keypair(keypairRef) match {
       case None => Left("keypair entity not found").vfuture
+      case Some(kp) if !usable(kp) => {
+        env.biscuitExtension.logger.error(s"the keypair '${kp.id}' is not in the tenant of the forge '${id}'")
+        Left("keypair entity not found in the tenant of the forge").vfuture
+      }
+      case Some(kp) if kp.pubKey.isEmpty || kp.privKey.isEmpty => Left("public or private key not defined in keypair entity").vfuture
       case Some(kp) => {
-        if (kp.pubKey.isEmpty || kp.privKey.isEmpty) {
-          Left("public or private key not defined in keypair entity").vfuture
-        } else {
-          remoteFactsLoaderRef match {
-            case None => {
-              createToken(kp.privKey, userOpt) match {
-                case Left(err) => Left(s"unable to forge token : ${err}").vfuture
-                case Right(token) => Right(token).vfuture
+        remoteFactsLoaderRef match {
+          case None => config.createToken(kp.privKey, userOpt, extraFacts).left.map(err => s"unable to forge token : ${err}").vfuture
+          case Some(remoteFactsRef) => {
+            env.biscuitExtension.states.biscuitRemoteFactsLoader(remoteFactsRef) match {
+              case None => Left("remote facts entity not found").vfuture
+              case Some(loader) if !usable(loader) => {
+                env.biscuitExtension.logger.error(s"the remote facts loader '${loader.id}' is not in the tenant of the forge '${id}'")
+                Left("remote facts entity not found in the tenant of the forge").vfuture
               }
-            }
-            case Some(remoteFactsRef) => {
-              env.biscuitExtension.states.biscuitRemoteFactsLoader(remoteFactsRef) match {
-                case None => Left("remote facts entity not found").vfuture
-                case Some(remoteFacts) => {
-                  remoteFacts.loadFacts(remoteFactsCtx).flatMap {
-                    case Left(error) => Left(error).vfuture
-                    case Right(remoteFacts) => {
-
-                      val finalConfig = config.copy(
-                        facts = config.facts ++ remoteFacts.facts ++ remoteFacts.acl ++ remoteFacts.roles,
-                      )
-
-                      finalConfig.createToken(kp.privKey, userOpt) match {
-                        case Left(_) => Left("unable to forge token").vfuture
-                        case Right(token) => Right(token).vfuture
-                      }
-                    }
+              case Some(loader) => {
+                loader.loadFacts(remoteFactsCtx).map {
+                  case Left(error) => Left(error)
+                  case Right(remoteFacts) => {
+                    val finalConfig = config.copy(
+                      facts = config.facts ++ remoteFacts.facts ++ remoteFacts.acl ++ remoteFacts.roles,
+                    )
+                    finalConfig.createToken(kp.privKey, userOpt, extraFacts).left.map(err => s"unable to forge token : ${err}")
                   }
                 }
               }
@@ -206,7 +197,7 @@ case class BiscuitTokenForge(
 object BiscuitTokenForge {
   val format = new Format[BiscuitTokenForge] {
     override def writes(o: BiscuitTokenForge): JsValue = {
-      Json.obj(
+      o.location.jsonWithKey ++ Json.obj(
         "id" -> o.id,
         "name" -> o.name,
         "description" -> o.description,
@@ -244,33 +235,64 @@ object BiscuitTokenForge {
       "biscuit-forge",
       "biscuit.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[BiscuitTokenForge](
-        format = BiscuitTokenForge.format,
-        clazz = classOf[BiscuitTokenForge],
-        keyf = id => datastores.biscuitTokenForgeDataStore.key(id),
-        extractIdf = c => datastores.biscuitTokenForgeDataStore.extractId(c),
-        extractIdJsonf = json => json.select("id").asString,
-        idFieldNamef = () => "id",
-        tmpl = (_, _, _) => {
-          BiscuitTokenForge(
-            id = IdGenerator.namedId("biscuit-forge", env),
-            name = "New biscuit forge",
-            description = "New biscuit forge",
-            location = EntityLocation.default,
-            config = BiscuitForgeConfig(),
-            keypairRef = ""
-          ).json
-        },
-        canRead = true,
-        canCreate = true,
-        canUpdate = true,
-        canDelete = true,
-        canBulk = true,
-        stateAll = () => states.allBiscuitTokenForge(),
-        stateOne = id => states.biscuitTokenForge(id),
-        stateUpdate = values => states.updateBiscuitTokenForge(values)
-      )
+      new BiscuitTokenForgeResourceAccess(env, datastores, states)
     )
+  }
+}
+
+object BiscuitTokenForgeResourceAccess {
+  private def validated(entity: BiscuitTokenForge): Either[JsValue, BiscuitTokenForge] = {
+    BiscuitDatalog.validate(entity.config.checks, entity.config.facts, entity.config.rules) match {
+      case Left(err) => Left(BiscuitUtils.badEntity(err))
+      case Right(_) => Right(entity)
+    }
+  }
+}
+
+class BiscuitTokenForgeResourceAccess(env: Env, datastores: BiscuitExtensionDatastores, states: BiscuitExtensionState)
+  extends GenericResourceAccessApiWithStateAndWriteValidation[BiscuitTokenForge](
+    format = BiscuitTokenForge.format,
+    clazz = classOf[BiscuitTokenForge],
+    keyf = id => datastores.biscuitTokenForgeDataStore.key(id),
+    extractIdf = c => datastores.biscuitTokenForgeDataStore.extractId(c),
+    extractIdJsonf = json => json.select("id").asString,
+    idFieldNamef = () => "id",
+    tmpl = (_, _, _) => {
+      BiscuitTokenForge(
+        id = IdGenerator.namedId("biscuit-forge", env),
+        name = "New biscuit forge",
+        description = "New biscuit forge",
+        location = EntityLocation.default,
+        config = BiscuitForgeConfig(),
+        keypairRef = ""
+      ).json
+    },
+    canRead = true,
+    canCreate = true,
+    canUpdate = true,
+    canDelete = true,
+    canBulk = true,
+    stateAll = () => states.allBiscuitTokenForge(),
+    stateOne = id => states.biscuitTokenForge(id),
+    stateUpdate = values => states.updateBiscuitTokenForge(values),
+    writeValidator = (entity, _, _, _, _, _, _) => BiscuitTokenForgeResourceAccess.validated(entity).vfuture,
+    writeChecker = (entity, _, _, _, _, _, _) => BiscuitTokenForgeResourceAccess.validated(entity).vfuture,
+  ) {
+
+  // a forge gives the use of the entities that it names: who writes it has to be able to read them. this is only called
+  // for the callers with limited rights
+  override def grantsMoreThan(json: JsValue, user: BackOfficeUser)(using env: Env): Boolean = {
+    def unreadable(entity: Option[EntityLocationSupport]): Boolean = entity.exists(e => !BiscuitUtils.canRead(user, e))
+    // what an expression will name is not known yet
+    def expression(ref: String, tenant: TenantId): Boolean = ref.contains("${") && !user.rights.tenantAdmin(tenant)
+    BiscuitTokenForge.format.reads(json) match {
+      case JsSuccess(forge, _) =>
+        val refs = Seq(forge.keypairRef) ++ forge.remoteFactsLoaderRef
+        unreadable(states.keypair(forge.keypairRef)) ||
+          unreadable(forge.remoteFactsLoaderRef.flatMap(states.biscuitRemoteFactsLoader)) ||
+          refs.exists(ref => expression(ref, forge.location.tenant))
+      case _ => false
+    }
   }
 }
 

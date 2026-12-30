@@ -1,9 +1,11 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit
 
 import biscuit.format.schema.Schema.PublicKey
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils
 import org.biscuitsec.biscuit.crypto.KeyPair
 import otoroshi.env.Env
-import otoroshi.next.workflow.{WorkflowError, WorkflowFunction, WorkflowRun}
+import otoroshi.models.{EntityLocationSupport, TenantId}
+import otoroshi.next.workflow.{WorkflowAdminExtension, WorkflowError, WorkflowFunction, WorkflowRun}
 import otoroshi.utils.syntax.implicits.*
 import play.api.libs.json.*
 
@@ -228,10 +230,18 @@ class BiscuitForgeFunction extends WorkflowFunction {
       "forge" -> "forge_id"
     )
   ))
-  override def call(args: JsObject)(using env: Env, ec: ExecutionContext): Future[Either[WorkflowError, JsValue]] = {
+  // the forge has to be in the tenant of the workflow, or in all of them. a workflow that is not saved yet has no
+  // location that can be trusted
+  private def usable(forge: EntityLocationSupport, wfr: WorkflowRun)(using env: Env): Boolean = {
+    env.adminExtensions.extension[WorkflowAdminExtension].flatMap(_.workflow(wfr.workflow_ref)) match {
+      case Some(workflow) => BiscuitUtils.isUsableFrom(forge, workflow.location)
+      case None => forge.location.tenant == TenantId.all
+    }
+  }
+  override def callWithRun(args: JsObject)(using env: Env, ec: ExecutionContext, wfr: WorkflowRun): Future[Either[WorkflowError, JsValue]] = {
     val forge = args.select("forge").asString
     val extension = env.biscuitExtension
-    extension.states.biscuitTokenForge(forge) match {
+    extension.states.biscuitTokenForge(forge).filter(f => usable(f, wfr)) match {
       case None => WorkflowError(s"biscuit forge not found", Some(Json.obj("forge_id" -> forge)), None).leftf
       case Some(forge) => {
         forge.forgeToken(Json.obj(), None) map {  // TODO: extract user from attrs

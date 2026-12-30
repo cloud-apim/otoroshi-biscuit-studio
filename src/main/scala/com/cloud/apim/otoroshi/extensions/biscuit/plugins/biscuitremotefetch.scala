@@ -194,7 +194,7 @@ class BiscuitRemoteTokenFetcherPlugin extends NgRequestTransformer {
   override def transformRequest(ctx: NgTransformerRequestContext)(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[Result, NgPluginHttpRequest]] = {
     val config_raw = ctx.cachedConfig(internalName)(BiscuitRemoteTokenFetcherConfig.format).getOrElse(BiscuitRemoteTokenFetcherConfig())
     // Apply EL on config
-    val config = BiscuitRemoteTokenFetcherConfig.format.reads(config_raw.json.stringify.evaluateEl(ctx.attrs).parseJson).asOpt.getOrElse(config_raw)
+    val config = BiscuitRemoteTokenFetcherConfig.format.reads(config_raw.json.evaluateElOnStrings(ctx.attrs)).asOpt.getOrElse(config_raw)
     fetchToken(config, ctx).flatMap{
       case Left(err) => Left(Results.BadGateway(s"unable to fetch token from remote - ${err}")).vfuture
       case Right(tokenOpt) => {

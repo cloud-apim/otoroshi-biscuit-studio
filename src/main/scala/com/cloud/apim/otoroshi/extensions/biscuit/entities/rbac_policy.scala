@@ -39,7 +39,7 @@ case class BiscuitRbacPolicy(
 object BiscuitRbacPolicy {
   val format = new Format[BiscuitRbacPolicy] {
     override def writes(o: BiscuitRbacPolicy): JsValue = {
-      Json.obj(
+      o.location.jsonWithKey ++ Json.obj(
         "enabled" -> o.enabled,
         "id" -> o.id,
         "name" -> o.name,

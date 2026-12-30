@@ -1,7 +1,7 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.plugins
 
 import org.apache.pekko.Done
-import com.cloud.apim.otoroshi.extensions.biscuit.entities.BiscuitExtractorConfig
+import com.cloud.apim.otoroshi.extensions.biscuit.entities.{BiscuitExtractorConfig, VerificationContext, VerifierConfig}
 import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils
 import org.biscuitsec.biscuit.token.Biscuit
 import org.biscuitsec.biscuit.token.builder.Term.Str
@@ -158,7 +158,11 @@ class BiscuitApiKeyBridgePlugin extends NgPreRouting {
                   case Left(err) =>
                     handleError(s"Biscuit token is not valid: ${err}")
                   case Right(biscuitToken) => {
-                    extractApiKey(ctx, biscuitToken, config)
+                    // the checks of the token and its revocation, before anything is read from it
+                    VerifierConfig().verify(biscuitToken, Some(VerificationContext(ctx.route, ctx.request, None, None, ctx.attrs))).flatMap {
+                      case Left(err) => handleError(s"Biscuit token is not valid: ${err}")
+                      case Right(_) => extractApiKey(ctx, biscuitToken, config)
+                    }
                   }
                 }
             }

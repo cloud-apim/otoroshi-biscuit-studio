@@ -1,14 +1,15 @@
 package com.cloud.apim.otoroshi.extensions.biscuit.entities
 
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.{BiscuitDatalog, BiscuitUtils}
 import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils.handleBiscuitErrors
 import org.biscuitsec.biscuit.token.Biscuit
-import org.biscuitsec.biscuit.token.builder.parser.Parser
-import otoroshi.api.{GenericResourceAccessApiWithState, Resource, ResourceVersion}
+import otoroshi.api.{GenericResourceAccessApiWithStateAndWriteValidation, Resource, ResourceVersion}
 import otoroshi.env.Env
 import otoroshi.models.{EntityLocation, EntityLocationSupport}
 import otoroshi.next.extensions.AdminExtensionId
 import otoroshi.security.IdGenerator
 import otoroshi.storage.{BasicStore, RedisLike, RedisLikeStore}
+import otoroshi.utils.TypedMap
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.{BiscuitExtensionDatastores, BiscuitExtensionState, biscuitExtensionOpt}
 import play.api.libs.json.*
@@ -22,21 +23,23 @@ case class AttenuatorConfig(
   def json: JsValue = AttenuatorConfig.format.writes(this)
 
   def attenuate(biscuitToken: Biscuit): Either[String, Biscuit] = {
-    val block = biscuitToken.create_block()
-    checks
-      .map(_.trim.stripSuffix(";"))
-      .map(Parser.check)
-      .filter(_.isRight)
-      .map(_.get()._2)
-      .foreach(r => block.add_check(r))
+    BiscuitDatalog.checks(checks).flatMap { checkList =>
+      val block = biscuitToken.create_block()
+      checkList.foreach(r => block.add_check(r))
 
-    Try(biscuitToken.attenuate(block)).toEither match {
-      case Left(err: org.biscuitsec.biscuit.error.Error) =>
-        Left(handleBiscuitErrors(err))
-      case Left(_) =>
-        Left(handleBiscuitErrors(new org.biscuitsec.biscuit.error.Error.InternalError()))
-      case Right(biscuitToken) => Right(biscuitToken)
+      Try(biscuitToken.attenuate(block)).toEither match {
+        case Left(err: org.biscuitsec.biscuit.error.Error) =>
+          Left(handleBiscuitErrors(err))
+        case Left(_) =>
+          Left(handleBiscuitErrors(new org.biscuitsec.biscuit.error.Error.InternalError()))
+        case Right(biscuitToken) => Right(biscuitToken)
+      }
     }
+  }
+
+  // the expressions of the lines of datalog only give values, see BiscuitDatalog.evaluateLine
+  def evaluateEl(attrs: TypedMap)(using env: Env): Either[String, AttenuatorConfig] = {
+    BiscuitDatalog.evaluateLines(checks)(_.evaluateEl(attrs)).map(lines => copy(checks = lines))
   }
 }
 
@@ -103,7 +106,7 @@ case class BiscuitAttenuator(
 object BiscuitAttenuator {
   val format = new Format[BiscuitAttenuator] {
     override def writes(o: BiscuitAttenuator): JsValue = {
-      Json.obj(
+      o.location.jsonWithKey ++ Json.obj(
         "enabled" -> o.enabled,
         "id" -> o.id,
         "keypair_ref" -> o.keypairRef,
@@ -134,6 +137,13 @@ object BiscuitAttenuator {
       }
   }
 
+  private def validated(entity: BiscuitAttenuator): Either[JsValue, BiscuitAttenuator] = {
+    BiscuitDatalog.validate(checks = entity.config.checks) match {
+      case Left(err) => Left(BiscuitUtils.badEntity(err))
+      case Right(_) => Right(entity)
+    }
+  }
+
   def resource(env: Env, datastores: BiscuitExtensionDatastores, states: BiscuitExtensionState): Resource = {
     Resource(
       "BiscuitAttenuator",
@@ -141,7 +151,7 @@ object BiscuitAttenuator {
       "biscuit-attenuator",
       "biscuit.extensions.cloud-apim.com",
       ResourceVersion("v1", true, false, true),
-      GenericResourceAccessApiWithState[BiscuitAttenuator](
+      GenericResourceAccessApiWithStateAndWriteValidation[BiscuitAttenuator](
         format = BiscuitAttenuator.format,
         clazz = classOf[BiscuitAttenuator],
         keyf = id => datastores.biscuitAttenuatorDataStore.key(id),
@@ -165,7 +175,9 @@ object BiscuitAttenuator {
         canBulk = true,
         stateAll = () => states.allBiscuitAttenuators(),
         stateOne = id => states.biscuitAttenuator(id),
-        stateUpdate = values => states.updateBiscuitAttenuators(values)
+        stateUpdate = values => states.updateBiscuitAttenuators(values),
+        writeValidator = (entity, _, _, _, _, _, _) => validated(entity).vfuture,
+        writeChecker = (entity, _, _, _, _, _, _) => validated(entity).vfuture,
       )
     )
   }

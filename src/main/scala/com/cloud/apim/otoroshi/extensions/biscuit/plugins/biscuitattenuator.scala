@@ -156,29 +156,35 @@ class BiscuitTokenAttenuatorPlugin extends NgRequestTransformer {
 
     env.biscuitExtensionOpt.flatMap(_.states.biscuitAttenuator(config.attenuatorRef)) match {
       case None => Left(Results.BadGateway(Json.obj("error" -> "attenuator_ref not found in your plugin configuration"))).vfuture
-      case Some(_attenuator) => {
-        val attenuator = _attenuator.copy(config = AttenuatorConfig.format.reads(_attenuator.config.json.stringify.evaluateEl(ctx.attrs).parseJson).get)
-        // Verify if the remoteFacts is enabled and the entity reference is provided
-        if (config.enableRemoteFacts && config.remoteFactsRef.nonEmpty) {
-          env.biscuitExtensionOpt.flatMap(_.states.biscuitRemoteFactsLoader(config.remoteFactsRef)) match {
-            case None => Left(Results.BadGateway(Json.obj("error" -> "remote_facts_ref not found in your plugin configuration"))).vfuture
-            case Some(remoteFactsEntity) => {
-              if (remoteFactsEntity.config.apiUrl.nonEmpty) {
-                val rconfig = BiscuitRemoteFactsConfig.format.reads(remoteFactsEntity.config.json.stringify.evaluateEl(ctx.attrs).parseJson).get
-                rconfig.getRemoteFacts(ctx.json.asObject ++ Json.obj("phase" -> "access", "plugin" -> "biscuit_attenuator")).flatMap {
-                  case Left(error) => Left(Results.BadGateway(Json.obj("error" -> s"Unable to get remote facts: ${error}"))).vfuture
-                  case Right(factsData) => {
-                    val attenuatorConfigWithRemoteFacts = attenuator.config.copy(checks = attenuator.config.checks ++ factsData.checks)
-                    doAttenuation(ctx, config, attenuator, attenuatorConfigWithRemoteFacts)
+      case Some(_attenuator) => _attenuator.config.evaluateEl(ctx.attrs) match {
+        case Left(err) => {
+          logger.error(s"Unable to read the attenuator '${_attenuator.id}' : ${err}")
+          Left(Results.BadRequest(Json.obj("error" -> "unable to attenuate the token"))).vfuture
+        }
+        case Right(attenuatorConfig) => {
+          val attenuator = _attenuator.copy(config = attenuatorConfig)
+          // Verify if the remoteFacts is enabled and the entity reference is provided
+          if (config.enableRemoteFacts && config.remoteFactsRef.nonEmpty) {
+            env.biscuitExtensionOpt.flatMap(_.states.biscuitRemoteFactsLoader(config.remoteFactsRef)) match {
+              case None => Left(Results.BadGateway(Json.obj("error" -> "remote_facts_ref not found in your plugin configuration"))).vfuture
+              case Some(remoteFactsEntity) => {
+                if (remoteFactsEntity.config.apiUrl.nonEmpty) {
+                  val rconfig = BiscuitRemoteFactsConfig.format.reads(remoteFactsEntity.config.json.evaluateElOnStrings(ctx.attrs)).get
+                  rconfig.getRemoteFacts(ctx.json.asObject ++ Json.obj("phase" -> "access", "plugin" -> "biscuit_attenuator")).flatMap {
+                    case Left(error) => Left(Results.BadGateway(Json.obj("error" -> s"Unable to get remote facts: ${error}"))).vfuture
+                    case Right(factsData) => {
+                      val attenuatorConfigWithRemoteFacts = attenuator.config.copy(checks = attenuator.config.checks ++ factsData.checks)
+                      doAttenuation(ctx, config, attenuator, attenuatorConfigWithRemoteFacts)
+                    }
                   }
+                } else {
+                  Left(Results.BadGateway(Json.obj("error" -> "bad remoteFacts entity configuration"))).vfuture
                 }
-              } else {
-                Left(Results.BadGateway(Json.obj("error" -> "bad remoteFacts entity configuration"))).vfuture
               }
             }
+          } else {
+            doAttenuation(ctx, config, attenuator, attenuator.config)
           }
-        } else {
-          doAttenuation(ctx, config, attenuator, attenuator.config)
         }
       }
     }

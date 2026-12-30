@@ -1,12 +1,13 @@
 package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.plugins
 
 import org.apache.pekko.stream.Materializer
-import com.cloud.apim.otoroshi.extensions.biscuit.entities.BiscuitTokenForge
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils
 import otoroshi.el.GlobalExpressionLanguage
 import otoroshi.env.Env
 import otoroshi.next.plugins.api.*
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.biscuitExtensionOpt
+import play.api.Logger
 import play.api.libs.json.*
 import play.api.mvc.{Result, Results}
 
@@ -69,6 +70,8 @@ object UserToBiscuitExtractorConfig {
 
 class UserToBiscuitExtractor extends NgRequestTransformer {
 
+  private val logger = Logger("user-to-biscuit-plugin")
+
   override def name: String = "Cloud APIM - User to Biscuit Extractor"
 
   override def description: Option[String] = "This plugin will forge a token from an authenticated user".some
@@ -102,26 +105,35 @@ class UserToBiscuitExtractor extends NgRequestTransformer {
     if (ctx.user.isDefined) {
       env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(config.forgeRef)) match {
         case None => Left(Results.BadGateway(Json.obj("error" -> "forge_ref not found"))).vfuture
+        case Some(forge) if !BiscuitUtils.isUsableFrom(forge, ctx.route.location) => {
+          logger.error(s"the forge '${forge.id}' is not in the tenant of the route '${ctx.route.id}'")
+          Left(Results.BadGateway(Json.obj("error" -> "forge_ref not found"))).vfuture
+        }
         case Some(forge) => {
-          val strForge = forge.json.stringify
-          val finalForge = if (strForge.contains("${")) {
-            val jsonStr = GlobalExpressionLanguage.apply(
-              value = strForge,
-              req = ctx.request.some,
-              service = None,
-              route = ctx.route.some,
-              apiKey = ctx.apikey,
-              user = ctx.user,
-              context = ctx.attrs.get(otoroshi.plugins.Keys.ElCtxKey).getOrElse(Map.empty),
-              attrs = ctx.attrs,
-              env = env,
-            )
-            BiscuitTokenForge.format.reads(jsonStr.parseJson).get
-          } else {
-            forge
+          def evaluate(value: String): String = GlobalExpressionLanguage.apply(
+            value = value,
+            req = ctx.request.some,
+            service = None,
+            route = ctx.route.some,
+            apiKey = ctx.apikey,
+            user = ctx.user,
+            context = ctx.attrs.get(otoroshi.plugins.Keys.ElCtxKey).getOrElse(Map.empty),
+            attrs = ctx.attrs,
+            env = env,
+          )
+          val forged = forge.config.evaluateEl(evaluate) match {
+            case Left(err) => Left(err).vfuture
+            case Right(forgeConfig) => forge.copy(
+              keypairRef = evaluate(forge.keypairRef),
+              remoteFactsLoaderRef = forge.remoteFactsLoaderRef.map(evaluate),
+              config = forgeConfig
+            ).forgeToken(Json.obj(), if (config.automaticFacts) ctx.user else None)
           }
-          finalForge.forgeToken(Json.obj(), if (config.automaticFacts) ctx.user else None).flatMap {
-            case Left(_) => ctx.otoroshiRequest.right.vfuture
+          forged.flatMap {
+            case Left(err) => {
+              logger.error(s"unable to forge a token with '${forge.id}' on route '${ctx.route.id}': ${err}")
+              ctx.otoroshiRequest.right.vfuture
+            }
             case Right(token) => {
               val finalRequest = ctx.otoroshiRequest
               val lowerName = config.extractorHeaderName.toLowerCase().trim

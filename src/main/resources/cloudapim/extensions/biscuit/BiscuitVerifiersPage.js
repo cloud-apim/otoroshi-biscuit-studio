@@ -167,6 +167,13 @@ class BiscuitVerifiersPage extends Component {
         transformer: (item) => ({ label: item.name, value: item.id }),
       },
     },
+    "config.ignore_remote_facts_errors": {
+      type: "bool",
+      props: {
+        label: "Ignore remote facts errors",
+        help: "Verify the token without the remote facts when they cannot be loaded. The revoked ids and the checks they provide are not applied in that case",
+      },
+    },
     "extractor.extractor_type": {
       type: 'select',
       props: {
@@ -237,6 +244,7 @@ class BiscuitVerifiersPage extends Component {
     "config.rbac_refs",
     ">>>Remote facts",
     "config.remote_facts_refs",
+    "config.ignore_remote_facts_errors",
     ">>>Token Extractor",
     "extractor.extractor_type",
     "extractor.extractor_name",

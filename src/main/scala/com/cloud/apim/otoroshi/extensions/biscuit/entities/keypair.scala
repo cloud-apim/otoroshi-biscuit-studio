@@ -46,7 +46,7 @@ case class BiscuitKeyPair(
 object BiscuitKeyPair {
   val format = new Format[BiscuitKeyPair] {
     override def writes(o: BiscuitKeyPair): JsValue = {
-      Json.obj(
+      o.location.jsonWithKey ++ Json.obj(
         "id" -> o.id,
         "name" -> o.name,
         "description" -> o.description,

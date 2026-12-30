@@ -2,7 +2,7 @@ package otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.plugins
 
 import org.apache.pekko.stream.Materializer
 import org.apache.pekko.util.ByteString
-import com.cloud.apim.otoroshi.extensions.biscuit.entities.BiscuitForgeConfig
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.{BiscuitDatalog, BiscuitUtils}
 import org.joda.time.DateTime
 import otoroshi.env.Env
 import otoroshi.models.{ApiKey, EntityIdentifier, ServiceGroupIdentifier}
@@ -10,6 +10,7 @@ import otoroshi.next.plugins.api.*
 import otoroshi.next.proxy.NgProxyEngineError
 import otoroshi.utils.syntax.implicits.*
 import otoroshi_plugins.com.cloud.apim.otoroshi.extensions.biscuit.biscuitExtensionOpt
+import play.api.Logger
 import play.api.libs.json.*
 import play.api.mvc.{Result, Results}
 import play.core.parsers.FormUrlEncodedParser
@@ -110,6 +111,8 @@ object ClientCredentialBiscuitTokenEndpointConfig {
 
 class ClientCredentialBiscuitTokenEndpoint extends NgBackendCall {
 
+  private val logger = Logger("biscuit-client-credentials-plugin")
+
   override def name: String = "Cloud APIM - Client credential Biscuit token endpoint"
   override def description: Option[String] =
     "This plugin provide the endpoint for the client_credential flow backed by a Biscuit access_token".some
@@ -205,6 +208,8 @@ class ClientCredentialBiscuitTokenEndpoint extends NgBackendCall {
         possibleApiKey.flatMap {
           case Some(apiKey) if apiKey.isValid(clientSecret) && apiKey.isActive() && apikeyAllowed(conf, apiKey, ctx) => {
             val forgeRef                     = apiKey.metadata.get("biscuit-forge").orElse(conf.forgeRef)
+            // the forge has to be usable by the entity that names it
+            val location                     = if (apiKey.metadata.contains("biscuit-forge")) apiKey.location else ctx.route.location
             forgeRef match {
               case None => Results.NotFound(
                 Json.obj(
@@ -213,37 +218,47 @@ class ClientCredentialBiscuitTokenEndpoint extends NgBackendCall {
                 )
               ).vfuture
               case Some(ref) => {
-                env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(ref)) match {
+                env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(ref)).filter { forge =>
+                  val usable = BiscuitUtils.isUsableFrom(forge, location)
+                  if (!usable) logger.error(s"the forge '${ref}' is not in the tenant '${location.tenant.value}' (route '${ctx.route.id}', apikey '${apiKey.clientId}')")
+                  usable
+                } match {
                   case None =>  Results.NotFound(
                     Json.obj(
                       "error"             -> "not_found",
                       "error_description" -> s"forge not found"
                     )
                   ).vfuture
-                  case Some(_forge) => {
-                    val forge = _forge.copy(config = BiscuitForgeConfig.format.reads(_forge.config.json.stringify.evaluateEl(ctx.attrs).parseJson).get)
-                    val newForge = forge.copy(
-                      config = forge.config.copy(
-                        facts = forge.config.facts ++ Seq(s"""client_id("${clientId}")""", s"""client_name("${apiKey.clientName}")""")
-                          ++ apiKey.metadata.filter(_._1.startsWith("biscuit_fact_")).map(t => s"""${t._1.replaceFirst("biscuit_fact_", "")}(${t._2})""").toSeq,
-                        checks = forge.config.checks ++ Seq(
-                          s"""check if time($$time), $$time <= ${DateTime.now().plusMillis(conf.expiration.toMillis.toInt).toString()}"""
-                        ) ++ apiKey.metadata.filter(_._1.startsWith("biscuit_check_")).values,
-                        resources = apiKey.metadata.filter(_._1.startsWith("biscuit_resource_")).map(t => s"""resource(${t._2})""").toSeq,
-                        rules = apiKey.metadata.filter(_._1.startsWith("biscuit_rule_")).values.toSeq,
-                      )
-                    ).applyOnWithOpt(aud) { (forge, aud) =>
-                      forge.copy(
-                        config = forge.config.copy(facts = forge.config.facts ++ Seq(s"""aud("${aud}")"""))
-                      )
+                  case Some(forge) => {
+                    val extraFacts = Seq(
+                      BiscuitDatalog.stringFact("client_id", clientId),
+                      BiscuitDatalog.stringFact("client_name", apiKey.clientName)
+                    ) ++ aud.map(v => BiscuitDatalog.stringFact("aud", v))
+                    val forged = forge.config.evaluateEl(_.evaluateEl(ctx.attrs)) match {
+                      case Left(err) => Left(err).vfuture
+                      case Right(config) => {
+                        forge.copy(
+                          config = config.copy(
+                            facts = config.facts ++ apiKey.metadata.filter(_._1.startsWith("biscuit_fact_")).map(t => s"""${t._1.replaceFirst("biscuit_fact_", "")}(${t._2})""").toSeq,
+                            checks = config.checks ++ Seq(
+                              s"""check if time($$time), $$time <= ${DateTime.now().plusMillis(conf.expiration.toMillis.toInt).toString()}"""
+                            ) ++ apiKey.metadata.filter(_._1.startsWith("biscuit_check_")).values,
+                            resources = apiKey.metadata.filter(_._1.startsWith("biscuit_resource_")).values.map(_.trim.stripPrefix("\"").stripSuffix("\"")).toSeq,
+                            rules = apiKey.metadata.filter(_._1.startsWith("biscuit_rule_")).values.toSeq,
+                          )
+                        ).forgeToken(ctx.json.asObject ++ Json.obj("phase" -> "backend", "plugin" -> "biscuit_client_credentials"), None, extraFacts)
+                      }
                     }
-                    newForge.forgeToken(ctx.json.asObject ++ Json.obj("phase" -> "backend", "plugin" -> "biscuit_client_credentials")).flatMap {
-                      case Left(err) => Results.NotFound(
-                        Json.obj(
-                          "error"             -> "internal_server_error",
-                          "error_description" -> err
-                        )
-                      ).vfuture
+                    forged.flatMap {
+                      case Left(err) => {
+                        logger.error(s"unable to forge a token with '${ref}' on route '${ctx.route.id}': ${err}")
+                        Results.NotFound(
+                          Json.obj(
+                            "error"             -> "internal_server_error",
+                            "error_description" -> "unable to forge the token"
+                          )
+                        ).vfuture
+                      }
                       case Right(accessToken) => {
                         Results
                           .Ok(

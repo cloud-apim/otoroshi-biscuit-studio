@@ -47,7 +47,7 @@ class RevokedTokensJob extends Job {
     val apiMethod = env.biscuitExtension.configuration.getOptional[String]("revocation_job.api_method")
     val apiHeaders = env.biscuitExtension.configuration.getOptional[Map[String, String]]("revocation_job.api_headers").getOrElse(Map.empty)
 
-    if (isJobActive && apiUrl.isDefined && apiUrl.isDefined) {
+    if (isJobActive && apiUrl.isDefined && apiMethod.isDefined) {
       logger.info("loading new revoked tokens from remote facts ...")
 
       val rfconfig = BiscuitRemoteFactsConfig(
@@ -57,7 +57,10 @@ class RevokedTokensJob extends Job {
       )
 
       rfconfig.getRemoteFacts(Json.obj()).flatMap {
-        case Left(_) => ().vfuture
+        case Left(err) => {
+          logger.error(s"unable to load the revoked tokens: ${err}")
+          ().vfuture
+        }
         case Right(rfdata) => {
           if (rfdata.revoked.nonEmpty) {
             rfdata.revoked.map {

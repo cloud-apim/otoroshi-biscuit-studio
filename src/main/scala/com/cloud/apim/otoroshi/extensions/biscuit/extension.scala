@@ -4,11 +4,12 @@ import org.apache.pekko.stream.Materializer
 import org.apache.pekko.stream.scaladsl.{Source, StreamConverters}
 import org.apache.pekko.util.ByteString
 import com.cloud.apim.otoroshi.extensions.biscuit.entities.*
-import com.cloud.apim.otoroshi.extensions.biscuit.utils.BiscuitUtils
+import com.cloud.apim.otoroshi.extensions.biscuit.utils.{BiscuitCaller, BiscuitUtils}
 import com.nimbusds.jose.jwk.Curve
 import com.nimbusds.jose.jwk.gen.OctetKeyPairGenerator
 import org.biscuitsec.biscuit.crypto.{KeyPair, PublicKey}
 import org.biscuitsec.biscuit.token.Biscuit
+import otoroshi.actions.ApiActionContext
 import otoroshi.env.Env
 import otoroshi.models.*
 import otoroshi.next.extensions.*
@@ -185,42 +186,55 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       method = "POST",
       path = "/extensions/cloud-apim/extensions/biscuit/tokens/_generate",
       wantsBody = true,
-      handle = (_, _, _, body) => handleGenerateToken(body)
+      handle = (_, request, user, body) => handleGenerateToken(body)(using BiscuitCaller.backoffice(request, user)(using env))
     ),
     AdminExtensionBackofficeAuthRoute(
       method = "POST",
       path = "/extensions/cloud-apim/extensions/biscuit/tokens/verifiers/_test",
       wantsBody = true,
-      handle = (_, _, _, body) => handleVerifierTester(body)
+      handle = (_, request, user, body) => handleVerifierTester(body)(using BiscuitCaller.backoffice(request, user)(using env))
     ),
     AdminExtensionBackofficeAuthRoute(
       method = "POST",
       path = "/extensions/cloud-apim/extensions/biscuit/remote-facts/_test",
       wantsBody = true,
-      handle = (_, _, _, body) => handleTestRemoteFacts(body)
+      handle = (_, request, user, body) => handleTestRemoteFacts(body)(using BiscuitCaller.backoffice(request, user)(using env))
     ),
     AdminExtensionBackofficeAuthRoute(
       method = "POST",
       path = "/extensions/cloud-apim/extensions/biscuit/tokens/attenuators/_test",
       wantsBody = true,
-      handle = (_, _, _, body) => handleAttenuatorTester(body)
+      handle = (_, request, user, body) => handleAttenuatorTester(body)(using BiscuitCaller.backoffice(request, user)(using env))
     ),
     // Routes for tokens revocation
     AdminExtensionBackofficeAuthRoute(
       method = "GET",
       path = "/extensions/cloud-apim/extensions/biscuit/tokens/revocation/_all",
       wantsBody = false,
-      handle = (_, _, _, _) => handleGetAllRevokedTokens()
+      handle = (_, request, user, _) => handleGetAllRevokedTokens()(using BiscuitCaller.backoffice(request, user)(using env))
     ),
     AdminExtensionBackofficeAuthRoute(
       method = "POST",
       path = "/extensions/cloud-apim/extensions/biscuit/tokens/revocation/_revoke",
       wantsBody = true,
-      handle = (_, _, _, body) => handleRevokeToken(body)
+      handle = (_, request, user, body) => handleRevokeToken(body)(using BiscuitCaller.backoffice(request, user)(using env))
     )
   )
 
-  def handleGetAllRevokedTokens(): Future[Result] = {
+  // the entities that a caller names are only used when this caller can read them, they do not exist for them otherwise
+  private def readableKeypair(id: String)(using caller: BiscuitCaller): Option[BiscuitKeyPair] = states.keypair(id).filter(caller.canRead)
+  private def readableForge(id: String)(using caller: BiscuitCaller): Option[BiscuitTokenForge] = states.biscuitTokenForge(id).filter(caller.canRead)
+  private def readableVerifier(id: String)(using caller: BiscuitCaller): Option[BiscuitVerifier] = states.biscuitVerifier(id).filter(caller.canRead)
+  private def readableAttenuator(id: String)(using caller: BiscuitCaller): Option[BiscuitAttenuator] = states.biscuitAttenuator(id).filter(caller.canRead)
+  private def readableRbacPolicy(id: String)(using caller: BiscuitCaller): Option[BiscuitRbacPolicy] = states.biscuitRbacPolicy(id).filter(caller.canRead)
+  private def readableRemoteFactsLoader(id: String)(using caller: BiscuitCaller): Option[RemoteFactsLoader] = states.biscuitRemoteFactsLoader(id).filter(caller.canRead)
+
+  // the revoked tokens are shared by all the tenants
+  private def superAdminOnly(f: => Future[Result])(using caller: BiscuitCaller): Future[Result] = {
+    if (caller.isSuperAdmin) f else ApiActionContext.forbidden.vfuture
+  }
+
+  def handleGetAllRevokedTokens()(using caller: BiscuitCaller): Future[Result] = superAdminOnly {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     env.biscuitExtension.datastores.biscuitRevocationDataStore.list().map {
       tokens =>
@@ -232,7 +246,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def handleRevokeToken(body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleRevokeToken(body: Option[Source[ByteString, ?]])(using caller: BiscuitCaller): Future[Result] = superAdminOnly {
 
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
@@ -309,11 +323,11 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def handleGenerateToken(body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleGenerateToken(body: Option[Source[ByteString, ?]])(using caller: BiscuitCaller): Future[Result] = {
     generateTokenFromBody(body, isAdminApiRoute = false)
   }
 
-  def generateTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean): Future[Result] = {
+  def generateTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean)(using caller: BiscuitCaller): Future[Result] = {
     given ev: Env = env
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
@@ -329,7 +343,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
 
         keypairRefOpt match {
           case Some(keyPairRef) => {
-            env.biscuitExtensionOpt.flatMap(_.states.keypair(keyPairRef)) match {
+            readableKeypair(keyPairRef) match {
               case Some(keypairDb) => createTokenWithKpRefAndConfig(bodyJson, keypairDb.id, isAdminApiRoute)
               case None => handleError("no keypair entity found", isAdminApiRoute)
             }
@@ -364,7 +378,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  private def createTokenWithKpRefAndConfig(bodyJson: JsValue, keypairId: String, isAdminApiRoute: Boolean)(using env: Env, ec: ExecutionContext): Future[Result] = {
+  private def createTokenWithKpRefAndConfig(bodyJson: JsValue, keypairId: String, isAdminApiRoute: Boolean)(using env: Env, ec: ExecutionContext, caller: BiscuitCaller): Future[Result] = {
     bodyJson.select("config").asOpt[JsValue] match {
       case None => handleError("no config provided", isAdminApiRoute)
       case Some(newTokenConfig) => {
@@ -372,8 +386,9 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
         val biscuitForgeConf = BiscuitForgeConfig.format.reads(newTokenConfig).asOpt.getOrElse(BiscuitForgeConfig())
         val remoteFactsRef = bodyJson.select("remoteFactsLoaderRef").asOpt[String]
 
-        env.biscuitExtensionOpt.flatMap(_.states.keypair(keypairId)) match {
+        readableKeypair(keypairId) match {
           case None => handleError("keypair entity not found", isAdminApiRoute)
+          case Some(_) if remoteFactsRef.exists(ref => readableRemoteFactsLoader(ref).isEmpty) => handleError("remote facts entity not found", isAdminApiRoute)
           case Some(keypair) => {
 
             val forgeConfig = BiscuitTokenForge(
@@ -381,7 +396,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
               name = "New Biscuit Forge",
               description = "New biscuit Forge",
               config = biscuitForgeConf,
-              location = EntityLocation.default,
+              location = keypair.location,
               remoteFactsLoaderRef = remoteFactsRef,
               keypairRef = keypair.id
             )
@@ -413,7 +428,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  private def createTokenWithPubPrivKeysAndConfig(bodyJson: JsValue, pubKey: String, privKey: String, isAdminApiRoute: Boolean)(using env: Env, ec: ExecutionContext): Future[Result] = {
+  private def createTokenWithPubPrivKeysAndConfig(bodyJson: JsValue, pubKey: String, privKey: String, isAdminApiRoute: Boolean)(using env: Env, ec: ExecutionContext, caller: BiscuitCaller): Future[Result] = {
     if (pubKey.isEmpty || privKey.isEmpty) {
       handleError("public or private key not provided", isAdminApiRoute)
     } else {
@@ -450,7 +465,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
               }
             }
             case Some(remoteFactsRef) => {
-              env.biscuitExtension.states.biscuitRemoteFactsLoader(remoteFactsRef) match {
+              readableRemoteFactsLoader(remoteFactsRef) match {
                 case None => handleError(s"remote facts entity not found", isAdminApiRoute)
                 case Some(remoteFacts) => {
                   remoteFacts.loadFacts().flatMap {
@@ -493,11 +508,11 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def handleVerifierTester(body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleVerifierTester(body: Option[Source[ByteString, ?]])(using caller: BiscuitCaller): Future[Result] = {
     verifyTokenFromBody(body, isAdminApiRoute = false)
   }
 
-  def verifyTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean): Future[Result] = {
+  def verifyTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean)(using caller: BiscuitCaller): Future[Result] = {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
     (body match {
@@ -515,16 +530,19 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
 
             verifierConfig match {
               case None => handleError("verifier config not provided or bad formatted", isAdminApiRoute)
+              case Some(config) if config.remoteFactsRefs.exists(ref => readableRemoteFactsLoader(ref).isEmpty) => handleError("remote facts entity not found", isAdminApiRoute)
+              case Some(config) if config.rbacPolicyRefs.exists(ref => readableRbacPolicy(ref).isEmpty) => handleError("rbac policy entity not found", isAdminApiRoute)
               case Some(config) => {
 
                 biscuitKeyPairRef match {
                   case None => handleError("keypairRef is empty", isAdminApiRoute)
+                  case Some(keypairRef) if readableKeypair(keypairRef).isEmpty => handleError("keypair entity not found", isAdminApiRoute)
                   case Some(keypairRef) => {
                     if (biscuitToken.isDefined && biscuitToken.nonEmpty && biscuitToken.get.trim.nonEmpty) {
                       verifyWithTokenInput(keypairRef, biscuitToken.get, config, isAdminApiRoute)
                     } else {
                       if (biscuitForgeRef.isDefined && biscuitForgeRef.nonEmpty) {
-                        env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(biscuitForgeRef.get)) match {
+                        readableForge(biscuitForgeRef.get) match {
                           case None => handleError("forge is not provided", isAdminApiRoute)
                           case Some(biscuitForge) => {
 
@@ -657,12 +675,14 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def handleTestRemoteFacts(body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleTestRemoteFacts(body: Option[Source[ByteString, ?]])(using caller: BiscuitCaller): Future[Result] = {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
     given ev: Env = env
 
     (body match {
+      // the test calls any api, like a loader does
+      case _ if !caller.canWriteKind(classOf[RemoteFactsLoader]) => ApiActionContext.forbidden.vfuture
       case None => Results.Ok(Json.obj("done" -> false, "error" -> "no body")).vfuture
       case Some(bodySource) => bodySource.runFold(ByteString.empty)(_ ++ _).flatMap { bodyRaw =>
         val bodyJson = bodyRaw.utf8String.parseJson
@@ -691,7 +711,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def handleAttenuatorTester(body: Option[Source[ByteString, ?]]): Future[Result] = {
+  def handleAttenuatorTester(body: Option[Source[ByteString, ?]])(using caller: BiscuitCaller): Future[Result] = {
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
     given ev: Env = env
@@ -726,7 +746,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
           keypairRef match {
             case None => handleError("no keypair or keypair_ref provided", isAdminApiRoute = false)
             case Some(keyPairRef) =>
-              env.biscuitExtensionOpt.flatMap(_.states.keypair(keyPairRef)) match {
+              readableKeypair(keyPairRef) match {
                 case None => handleError("no keypair found", isAdminApiRoute = false)
                 case Some(keypairDb) =>
                   processTokenAttenuation(tokenBody, biscuitForgeRef, attenuatorChecks, keypairDb.pubKey).flatMap {
@@ -756,7 +776,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def processTokenAttenuation(tokenBody: Option[String], forgeRef: Option[String], attenuatorChecks: Option[List[String]], pubKey: String, kpAlgo: String = "ED25519")(using env: Env, ec: ExecutionContext): Future[Either[String, Biscuit]] = {
+  def processTokenAttenuation(tokenBody: Option[String], forgeRef: Option[String], attenuatorChecks: Option[List[String]], pubKey: String, kpAlgo: String = "ED25519")(using env: Env, ec: ExecutionContext, caller: BiscuitCaller): Future[Either[String, Biscuit]] = {
     if (forgeRef.isDefined && forgeRef.nonEmpty) {
       forgeTokenFromForgeId(forgeRef.get).flatMap {
         case Left(err) => Left(s"got error during token generation from forge = ${err}").vfuture
@@ -793,8 +813,8 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     }
   }
 
-  def forgeTokenFromForgeId(forgeId: String)(using env: Env, ec: ExecutionContext): Future[Either[String, Biscuit]] = {
-    env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(forgeId)) match {
+  def forgeTokenFromForgeId(forgeId: String)(using env: Env, ec: ExecutionContext, caller: BiscuitCaller): Future[Either[String, Biscuit]] = {
+    readableForge(forgeId) match {
       case None => Left("forge entity doesn't exist").vfuture
       case Some(forge) => {
         env.biscuitExtensionOpt.flatMap(_.states.keypair(forge.keypairRef)) match {
@@ -1432,7 +1452,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/tokens/revocation/_revoke",
       wantsBody = true,
-      (_, _, _, body) => {
+      (_, request, apikey, body) => superAdminOnly {
         given ec: ExecutionContext = env.otoroshiExecutionContext
         given mat: Materializer = env.otoroshiMaterializer
 
@@ -1469,13 +1489,13 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
               ).vfuture
             }
         })
-      }
+      }(using BiscuitCaller.adminApi(request, apikey)(using env))
     ),
     AdminExtensionAdminApiRoute(
       "GET",
       "/api/extensions/biscuit/tokens/revocation/_all",
       wantsBody = false,
-      (_, _, _, _) => {
+      (_, request, apikey, _) => superAdminOnly {
         given ec: ExecutionContext = env.otoroshiExecutionContext
 
         env.biscuitExtension.datastores.biscuitRevocationDataStore.list().map {
@@ -1486,14 +1506,15 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
               )
             )
         }
-      }
+      }(using BiscuitCaller.adminApi(request, apikey)(using env))
     ),
     // Generate a token from a body
     AdminExtensionAdminApiRoute(
       "POST",
       "/api/extensions/biscuit/tokens/_generate",
       wantsBody = true,
-      (_, _, _, body) => {
+      (_, request, apikey, body) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         generateTokenFromBody(body, isAdminApiRoute = true)
       }
     ),
@@ -1502,20 +1523,21 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/biscuit-forges/:id/_generate",
       wantsBody = false,
-      (ctx, request, apk, _) => {
+      (ctx, request, apikey, _) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         given ev: Env = env
         given ec: ExecutionContext = env.otoroshiExecutionContext
 
         ctx.named("id") match {
           case None => Results.NotFound(Json.obj("error" -> "Path parameter 'id' is not found")).vfuture
           case Some(forgeId) => {
-            env.biscuitExtensionOpt.flatMap(_.states.biscuitTokenForge(forgeId)) match {
+            readableForge(forgeId) match {
               case None => Results.NotFound(Json.obj("error" -> "Forge not found")).vfuture
               case Some(forge) => {
                 val remoteCtx = Json.obj(
                   "snowflake" -> JsNull,
                   "backend" -> JsNull,
-                  "apikey" -> apk.lightJson,
+                  "apikey" -> apikey.lightJson,
                   "user" -> JsNull,
                   "raw_request" -> JsonHelpers.requestToJson(request, TypedMap.empty),
                   "config" -> Json.obj(),
@@ -1546,7 +1568,8 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/tokens/_verify",
       wantsBody = true,
-      (_, _, _, body) => {
+      (_, request, apikey, body) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         verifyTokenFromBody(body, isAdminApiRoute = true)
       }
     ),
@@ -1555,14 +1578,15 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/biscuit-verifiers/:id/_verify",
       wantsBody = true,
-      (ctx, _, _, body) => {
+      (ctx, request, apikey, body) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         given ec: ExecutionContext = env.otoroshiExecutionContext
         given mat: Materializer = env.otoroshiMaterializer
 
         ctx.named("id") match {
           case None => Results.NotFound(Json.obj("error" -> "Path parameter 'id' is not found")).vfuture
           case Some(verifierId) => {
-            env.biscuitExtension.states.biscuitVerifier(verifierId) match {
+            readableVerifier(verifierId) match {
               case None => Results.NotFound(Json.obj("error" -> "The verifier entity is not found")).vfuture
               case Some(verifier) => {
                 body match {
@@ -1593,7 +1617,8 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/tokens/_attenuate",
       wantsBody = true,
-      (_, _, _, body) => {
+      (_, request, apikey, body) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         attenuateTokenFromBody(body, isAdminApiRoute = true)
       }
     ),
@@ -1602,7 +1627,8 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
       "POST",
       "/api/extensions/biscuit/biscuit-attenuators/:id/_attenuate",
       wantsBody = true,
-      (ctx, _, _, body) => {
+      (ctx, request, apikey, body) => {
+        given caller: BiscuitCaller = BiscuitCaller.adminApi(request, apikey)(using env)
         given ev: Env = env
         given ec: ExecutionContext = env.otoroshiExecutionContext
         given mat: Materializer = env.otoroshiMaterializer
@@ -1615,7 +1641,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
             )
           ).vfuture
           case Some(attenuatorId) => {
-            env.biscuitExtension.states.biscuitAttenuator(attenuatorId) match {
+            readableAttenuator(attenuatorId) match {
               case None => Results.NotFound(
                 Json.obj(
                   "status" -> "error",
@@ -1679,7 +1705,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
     )
   )
 
-  def attenuateTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean): Future[Result] = {
+  def attenuateTokenFromBody(body: Option[Source[ByteString, ?]], isAdminApiRoute: Boolean)(using caller: BiscuitCaller): Future[Result] = {
     given ev: Env = env
     given ec: ExecutionContext = env.otoroshiExecutionContext
     given mat: Materializer = env.otoroshiMaterializer
@@ -1715,7 +1741,7 @@ class BiscuitExtension(val env: Env) extends AdminExtension {
           keypairRef match {
             case None => handleError("no keypair or keypair_ref provided", isAdminApiRoute)
             case Some(keyPairRef) =>
-              env.biscuitExtensionOpt.flatMap(_.states.keypair(keyPairRef)) match {
+              readableKeypair(keyPairRef) match {
                 case None => handleError("no keypair found", isAdminApiRoute)
                 case Some(keypairDb) =>
                   processTokenAttenuation(tokenBody, None, attenuatorChecks, keypairDb.pubKey).flatMap {
