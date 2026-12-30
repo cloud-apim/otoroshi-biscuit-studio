@@ -45,6 +45,10 @@ Furthermore, the forge allows for the definition and application of "rules" and 
 }
 ```
 
+The keypair and the remote facts loader of a forge have to be in the same tenant as the forge, or in all the tenants. The same applies to the routes and the workflows that use a forge.
+
+The `checks`, `facts` and `rules` are lines of datalog. Every line has to be readable: a forge with an unreadable line cannot be saved, and does not create any token.
+
 ## Demo
 
 Firstly, let's create a new [KeyPair](/docs/entities/keypairs). 

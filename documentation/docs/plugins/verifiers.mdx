@@ -60,7 +60,7 @@ Here is a demo configuration :
 | Item            | Type       | Default value |          Explanation        |
 |-----------------|------------|---------------|-----------------------------|
 | `verifier_refs` | Array      | `[]` | A list a of verifier entities |
-| `enforce`       | Boolean    | `true` | If enabled and neither verifier could verify rightly the token, then should return forbidden. |
+| `enforce`       | Boolean    | `true` | If enabled and neither verifier could verify rightly the token, then should return forbidden. This is also the case when none of the `verifier_refs` exists. |
 
 
 # Biscuit Verifier Plugin Default Facts

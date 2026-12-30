@@ -73,7 +73,8 @@ The following JSON configuration defines a Biscuit Verifier with a time constrai
 | `keypair_ref` | String      |  | Reference to the [keypair entity](/docs/entities/keypairs) used for token verification |
 | `name` | String      | `New Biscuit Verifier` | Human-readable name for the verifier. |
 | `description` | String      | `New Biscuit Verifier` | Description of the verifier’s purpose. |
-| `remote_facts_refs` | String      |  | Reference to the [Remote Facts entity](/docs/entities/remotefacts) to load external facts|
+| `remote_facts_refs` | Array      | `[]` | References to the [Remote Facts entities](/docs/entities/remotefacts) to load external facts|
+| `ignore_remote_facts_errors` | Boolean      | `false` | If enabled, the token is verified without the remote facts when their API cannot be called. The `revoked` ids and the `checks` that this API provides are not applied in that case |
 
 ## Get a Biscuit Verifier Entity template with Otoroshi's API
 
@@ -168,6 +169,12 @@ curl -X POST -H 'Content-Type: application/x-ndjson' \
 
 ## Configuration Examples
 
+The `checks`, `facts`, `rules` and `policies` of a verifier are lines of datalog. Every line has to be readable: a verifier with an unreadable line cannot be saved, and does not accept any token.
+
+The lines can use the expression language of Otoroshi (`${req.headers.foo}`, `${user.email}`, etc.). An expression gives a value of the line: put it between quotes to get a string (`user("${user.email}")`), or without quotes to get an integer, a boolean or a date. A value that contains `"` or `\` cannot be used.
+
+When no policy is configured, a token that passes all the checks is accepted.
+
 ### Rules
 
 Rules are logical expressions used to define conditions under which certain actions are authorized. They can combine facts, predicates, and other rules to evaluate permissions.
@@ -178,10 +185,10 @@ The following rule determines whether a user is allowed to perform an operation 
 
 ```javascript
 is_allowed($user, $res, $op) <- 
-    user($user),          // Declares the user
-    resource($res),       // Declares the resource
-    operation($op),       // Declares the operation
-    right($user, $res, $op); // Verifies the user has the necessary rights
+    user($user),
+    resource($res),
+    operation($op),
+    right($user, $res, $op);
 ```
 
 In this example:
@@ -231,12 +238,14 @@ This policy specifies that:
 Policies can also include deny conditions, such as:
 
 ```javascript
-deny if user($user), resource($res), operation($op), not right($user, $res, $op);
+deny if operation("write"), role($user, "read-only");
 ```
 
 This policy denies access if:
-- A user, resource, and operation are defined.
-- The user does not have the corresponding right for the resource and operation.
+- The operation is a write.
+- The user has the "read-only" role.
+
+The policies are evaluated in order, and the first one that matches is applied: put the `deny` policies before the `allow` ones. A token that matches no policy is refused.
 
 ---
 
@@ -249,7 +258,7 @@ Biscuit tokens support additional contextual restrictions using caveats. Caveats
 To restrict access to a specific time range:
 
 ```javascript
-time($t), $t <= 1672531200, $t >= 1672444800;
+check if time($t), $t <= 2023-01-01T00:00:00Z, $t >= 2022-12-31T00:00:00Z;
 ```
 
 Here:
@@ -261,7 +270,7 @@ Here:
 To restrict access based on IP address:
 
 ```javascript
-ip("192.168.1.1");
+check if ip_address("192.168.1.1");
 ```
 
 Access is allowed only if the IP matches `192.168.1.1`.
@@ -275,7 +284,7 @@ Access is allowed only if the IP matches `192.168.1.1`.
 Defining a hierarchy where admin users have access to all resources and operations:
 
 ```javascript
-right($user, $res, $op) <- role($user, "admin");
+right($user, $res, $op) <- role($user, "admin"), resource($res), operation($op);
 ```
 
 ### Read-Only Role
@@ -283,7 +292,7 @@ right($user, $res, $op) <- role($user, "admin");
 Defining a "read-only" role:
 
 ```javascript
-right($user, $res, "read") <- role($user, "read-only");
+right($user, $res, "read") <- role($user, "read-only"), resource($res);
 ```
 
 ### Resource-Specific Rights

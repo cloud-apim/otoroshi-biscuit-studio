@@ -20,7 +20,8 @@ Here is a sample configuration for the plugin:
   "extractor_type": "header",          // Type of extractor: 'header', 'query', or 'cookie'.
   "extractor_name": "Authorization",   // The name of the extractor, usually the header name (e.g., "Authorization").
   "enforce": true,                     // Boolean value: Whether to enforce the extraction (true/false).
-  "username_key": "name"               // The key in the Biscuit token that represents the username.
+  "username_key": "name",              // The key in the Biscuit token that represents the username.
+  "verifier_ref": null                 // The reference to a verifier entity the token has to pass (optional).
 }
 ```
 
@@ -43,6 +44,13 @@ Here is a sample configuration for the plugin:
 
 - **`username_key`**:  
   - The key name in the Biscuit token that holds the username. Typically, this is `"name"` or another identifier used for the user.
+
+- **`verifier_ref`**:  
+  - The ID of a [verifier](/docs/entities/verifiers) that is applied to the extracted token. The verifier has to use the keypair the token is signed with, and its own token extractor is not used here. When the verifier does not exist, the token is not valid.
+
+The checks of the token itself (expiration, etc.) and its revocation are always verified, with or without a `verifier_ref`.
+
+The user and its profile are only made of the facts of the first block of the token, the one that is signed with the keypair. The facts added by an attenuation are not part of it.
 
 ## Example Use Case
 
